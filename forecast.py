@@ -1,264 +1,203 @@
-import time
+"""
+Daily Transaction Volume Forecasting with LightGBM
+=================================================
+
+Forecasts the daily number of transactions of each iyzico merchant for the
+next three months (92 days).
+
+Validation design
+    train        2018-01-01 - 2020-06-30   model fitting
+    early stop   2020-07-01 - 2020-09-30   choose the number of boosting rounds
+    test         2020-10-01 - 2020-12-31   final evaluation (SMAPE)
+
+All lag, rolling and exponentially weighted features are shifted by at least
+92 days, so that every feature is known at the time of the forecast.
+
+Usage:
+    python forecast.py --data data/iyzico_data.csv
+    python forecast.py --data data/iyzico_data.csv --eda
+"""
+
+import argparse
+from pathlib import Path
+
+import lightgbm as lgb
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from matplotlib import pyplot as plt
-import seaborn as sns
-import lightgbm as lgb
-import warnings
 
-pd.set_option('display.max_columns', None)
-pd.set_option('display.max_rows', None)
-pd.set_option('display.width', 500)
-pd.set_option('display.float_format', lambda x: '%.3f' % x)
-warnings.filterwarnings('ignore')
+pd.set_option("display.width", 170)
 
+TARGET = "Total_Transaction"
+HORIZON = 92  # days between the forecast date and the last forecast day
+EARLY_STOP_START = "2020-07-01"
+TEST_START = "2020-10-01"
 
+LAGS = [92, 120, 150, 180, 270, 364, 365, 366, 540, 728, 730]
+ROLLING_WINDOWS = [30, 90, 180, 365]
+EWM_ALPHAS = [0.95, 0.9, 0.7, 0.5]
+EWM_LAGS = [92, 180, 365]
 
-###############################################################
-# Görev 1 : Veri Setinin Keşfi
-###############################################################
+# Days with unusual shopping behaviour (2020 included, because it is in the test period)
+BLACK_FRIDAY = ["2018-11-23", "2018-11-24", "2019-11-29", "2019-11-30", "2020-11-27", "2020-11-28"]
+SUMMER_SOLSTICE = [f"{year}-06-{day}" for year in (2018, 2019, 2020) for day in (19, 20, 21, 22)]
 
-# 1. iyzico_data.csv dosyasını okutunuz. transaction_date değişkeninin tipini date'e çeviriniz.
-df = pd.read_csv("iyzico_data.csv")
-df.drop("Unnamed: 0", axis=1,inplace=True)
-df.head()
-df.tail()
-df["transaction_date"] = pd.to_datetime(df["transaction_date"])
-df.shape
-
-
-# 2.Veri setinin başlangıc ve bitiş tarihleri nedir?
-df["transaction_date"].min() # Timestamp('2018-01-01 00:00:00')
-df["transaction_date"].max() # Timestamp('2020-12-31 00:00:00')
-
-# 3.Her üye iş yerindeki toplam işlem sayısı kaçtır?
-df["merchant_id"].unique()
-
-# 4.Her üye iş yerindeki toplam ödeme miktarı kaçtır?
-df.groupby("merchant_id").agg({"Total_Paid":"sum"})
-
-# 5.üye iş yerlerinin her bir yıl içerisindeki transaction count grafiklerini gözlemleyiniz.
-for id in df.merchant_id.unique():
-    plt.figure(figsize=(15, 15))
-    plt.subplot(3, 1, 1, title = str(id) + ' 2018-2019 Transaction Count')
-    df[(df.merchant_id == id) &( df.transaction_date >= "2018-01-01" )& (df.transaction_date < "2019-01-01")]["Total_Transaction"].plot()
-    plt.xlabel('')
-    plt.subplot(3, 1, 2,title = str(id) + ' 2019-2020 Transaction Count')
-    df[(df.merchant_id == id) &( df.transaction_date >= "2019-01-01" )& (df.transaction_date < "2020-01-01")]["Total_Transaction"].plot()
-    plt.xlabel('')
-    plt.show()
+LGB_PARAMS = {
+    "objective": "regression",
+    "metric": "mae",
+    "num_leaves": 10,
+    "learning_rate": 0.02,
+    "feature_fraction": 0.8,
+    "max_depth": 5,
+    "seed": 42,
+    "verbose": -1,
+}
 
 
-###############################################################
-# Görev 2 : Feature Engineering
-###############################################################
+# -----------------------------------------------------------------------------
+# 1. Data and exploration
+# -----------------------------------------------------------------------------
+def load_data(path):
+    df = pd.read_csv(path)
+    df = df.drop(columns=[col for col in df.columns if col.startswith("Unnamed")])
+    df["transaction_date"] = pd.to_datetime(df["transaction_date"])
+    return df.sort_values(["merchant_id", "transaction_date"]).reset_index(drop=True)
 
-########################
-# Date Features
-########################
 
-def create_date_features(df, date_column):
-    df['month'] = df[date_column].dt.month
-    df['day_of_month'] = df[date_column].dt.day
-    df['day_of_year'] = df[date_column].dt.dayofyear
-    df['week_of_year'] = df[date_column].dt.weekofyear
-    df['day_of_week'] = df[date_column].dt.dayofweek
-    df['year'] = df[date_column].dt.year
-    df["is_wknd"] = df[date_column].dt.weekday // 4
-    df['is_month_start'] =df[date_column].dt.is_month_start.astype(int)
-    df['is_month_end'] = df[date_column].dt.is_month_end.astype(int)
-    df['quarter'] = df[date_column].dt.quarter
-    df['is_quarter_start'] = df[date_column].dt.is_quarter_start.astype(int)
-    df['is_quarter_end'] = df[date_column].dt.is_quarter_end.astype(int)
-    df['is_year_start'] = df[date_column].dt.is_year_start.astype(int)
-    df['is_year_end'] = df[date_column].dt.is_year_end.astype(int)
+def explore(df, output):
+    """Print a short summary and save the daily transactions of each merchant."""
+    print(f"Period: {df['transaction_date'].min():%Y-%m-%d} - {df['transaction_date'].max():%Y-%m-%d}")
+    summary = df.groupby("merchant_id").agg(
+        days=("transaction_date", "count"),
+        total_transactions=(TARGET, "sum"),
+        total_paid=("Total_Paid", "sum"),
+    )
+    print(summary, "\n")
+
+    merchants = df["merchant_id"].unique()
+    fig, axes = plt.subplots(len(merchants), 1, figsize=(14, 2.2 * len(merchants)), sharex=True)
+    for ax, merchant in zip(np.atleast_1d(axes), merchants):
+        data = df[df["merchant_id"] == merchant]
+        ax.plot(data["transaction_date"], data[TARGET], linewidth=0.6)
+        ax.set_title(f"Merchant {merchant}", fontsize=10)
+    fig.tight_layout()
+    fig.savefig(output / "daily_transactions.png", dpi=110)
+    plt.close(fig)
+
+
+# -----------------------------------------------------------------------------
+# 2. Features
+# -----------------------------------------------------------------------------
+def add_date_features(df):
+    date = df["transaction_date"].dt
+    df["month"] = date.month
+    df["day_of_month"] = date.day
+    df["day_of_year"] = date.dayofyear
+    df["week_of_year"] = date.isocalendar().week.astype(int)
+    df["day_of_week"] = date.dayofweek
+    df["is_weekend"] = (date.dayofweek >= 5).astype(int)   # Saturday and Sunday
+    df["is_month_start"] = date.is_month_start.astype(int)
+    df["is_month_end"] = date.is_month_end.astype(int)
+    df["quarter"] = date.quarter
+    df["is_black_friday"] = df["transaction_date"].isin(pd.to_datetime(BLACK_FRIDAY)).astype(int)
+    df["is_summer_solstice"] = df["transaction_date"].isin(pd.to_datetime(SUMMER_SOLSTICE)).astype(int)
     return df
 
-df = create_date_features(df, "transaction_date")
-df.head()
 
-# Üye iş yerlerinin yıl ve ay bazında işlem sayılarının incelenmesi
-df.groupby(["merchant_id","year","month","day_of_month"]).agg({"Total_Transaction": ["sum", "mean", "median", "std",]})
-
-# Üye iş yerlerinin yıl ve ay bazında toplam ödeme miktarlarının incelenmesi
-df.groupby(["merchant_id","year","month"]).agg({"Total_Paid": ["sum", "mean", "median", "std",]})
-
-
-########################
-# Lag/Shifted Features
-########################
-
-def random_noise(dataframe):
-    return np.random.normal(scale=1.6, size=(len(dataframe),))
-
-def lag_features(dataframe, lags):
-    for lag in lags:
-        dataframe['sales_lag_' + str(lag)] = dataframe.groupby(["merchant_id"])['Total_Transaction'].transform(
-            lambda x: x.shift(lag)) + random_noise(dataframe)
-    return dataframe
-
-df = lag_features(df, [91,92,170,171,172,173,174,175,176,177,178,179,180,181,182,183,184,185,186,187,188,189,190,
-                       350,351,352,352,354,355,356,357,358,359,360,361,362,363,364,365,366,367,368,369,370,
-                       538,539,540,541,542,
-                       718,719,720,721,722])
+def add_history_features(df):
+    """Lag, rolling mean and EWM features, all shifted by at least HORIZON days."""
+    series = df.groupby("merchant_id")[TARGET]
+    for lag in LAGS:
+        df[f"lag_{lag}"] = series.shift(lag)
+    for window in ROLLING_WINDOWS:
+        df[f"roll_mean_{window}"] = series.transform(lambda x: x.shift(HORIZON).rolling(window, min_periods=10).mean())
+    for alpha in EWM_ALPHAS:
+        for lag in EWM_LAGS:
+            name = f"ewm_{str(alpha).replace('.', '')}_lag_{lag}"
+            df[name] = series.transform(lambda x: x.shift(lag).ewm(alpha=alpha).mean())
+    return df
 
 
-########################
-# Rolling Mean Features
-########################
-
-def roll_mean_features(dataframe, windows):
-    for window in windows:
-        dataframe['sales_roll_mean_' + str(window)] = dataframe.groupby("merchant_id")['Total_Transaction']. \
-                                                          transform(
-            lambda x: x.shift(1).rolling(window=window, min_periods=10, win_type="triang").mean()) + random_noise(
-            dataframe)
-    return dataframe
-
-df = roll_mean_features(df, [91,92,178,179,180,181,182,359,360,361,449,450,451,539,540,541,629,630,631,720])
+def build_features(df):
+    df = add_history_features(add_date_features(df.copy()))
+    df = pd.get_dummies(df, columns=["merchant_id", "day_of_week", "month"], dtype=int)
+    df["log_target"] = np.log1p(df[TARGET])
+    return df
 
 
-########################
-# Exponentially Weighted Mean Features
-########################
-
-def ewm_features(dataframe, alphas, lags):
-    for alpha in alphas:
-        for lag in lags:
-            dataframe['sales_ewm_alpha_' + str(alpha).replace(".", "") + "_lag_" + str(lag)] = \
-                dataframe.groupby("merchant_id")['Total_Transaction'].transform(lambda x: x.shift(lag).ewm(alpha=alpha).mean())
-    return dataframe
-
-alphas = [0.95, 0.9, 0.8, 0.7, 0.5]
-lags = [91,92,178,179,180,181,182,359,360,361,449,450,451,539,540,541,629,630,631,720]
-
-df = ewm_features(df, alphas, lags)
-df.head()
-
-# Döviz kuru, fiyat teklif ind.
-
-########################
-# Black Friday - Summer Solstice
-########################
-
-df["is_black_friday"] = 0
-df.loc[df["transaction_date"].isin(["2018-11-22","2018-11-23","2019-11-29","2019-11-30"]) ,"is_black_friday"]=1
-
-df["is_summer_solstice"] = 0
-df.loc[df["transaction_date"].isin(["2018-06-19","2018-06-20","2018-06-21","2018-06-22",
-                                    "2019-06-19","2019-06-20","2019-06-21","2019-06-22",]) ,"is_summer_solstice"]=1
+# -----------------------------------------------------------------------------
+# 3. Evaluation
+# -----------------------------------------------------------------------------
+def smape(actual, forecast):
+    """Symmetric mean absolute percentage error, in percent (0 = perfect)."""
+    actual, forecast = np.asarray(actual, float), np.asarray(forecast, float)
+    keep = ~((actual == 0) & (forecast == 0))
+    actual, forecast = actual[keep], forecast[keep]
+    return 200 * np.mean(np.abs(forecast - actual) / (np.abs(actual) + np.abs(forecast)))
 
 
+def seasonal_naive(test):
+    """Baseline: the value of the same weekday one year (364 days) earlier."""
+    return test["lag_364"].values
 
 
-########################
-# One-Hot Encoding
-########################
+def main():
+    parser = argparse.ArgumentParser(description="Daily transaction forecasting with LightGBM")
+    parser.add_argument("--data", default="data/iyzico_data.csv", help="Path to the input CSV")
+    parser.add_argument("--output", default="output", help="Folder for results and figures")
+    parser.add_argument("--eda", action="store_true", help="Print the exploratory analysis")
+    args = parser.parse_args()
 
-df = pd.get_dummies(df, columns=['merchant_id','day_of_week', 'month'])
-df['Total_Transaction'] = np.log1p(df["Total_Transaction"].values)
+    output = Path(args.output)
+    output.mkdir(exist_ok=True)
 
+    raw = load_data(args.data)
+    if args.eda:
+        explore(raw, output)
 
-########################
-# Custom Cost Function
-########################
+    data = build_features(raw)
+    features = [c for c in data.columns if c not in ["transaction_date", TARGET, "Total_Paid", "log_target"]]
 
-# MAE: mean absolute error
-# MAPE: mean absolute percentage error
-# SMAPE: Symmetric mean absolute percentage error (adjusted MAPE)
+    train = data[data["transaction_date"] < EARLY_STOP_START]
+    early = data[(data["transaction_date"] >= EARLY_STOP_START) & (data["transaction_date"] < TEST_START)]
+    test = data[data["transaction_date"] >= TEST_START]
+    print(f"Train: {len(train)} rows | early stopping: {len(early)} rows | test: {len(test)} rows")
 
+    # Step 1: choose the number of boosting rounds on the early-stopping period
+    model = lgb.train(
+        LGB_PARAMS,
+        lgb.Dataset(train[features], train["log_target"]),
+        num_boost_round=3000,
+        valid_sets=[lgb.Dataset(early[features], early["log_target"])],
+        callbacks=[lgb.early_stopping(200, verbose=False)],
+    )
+    rounds = model.best_iteration
+    print(f"Best number of boosting rounds: {rounds}")
 
-def smape(preds, target):
-    n = len(preds)
-    masked_arr = ~((preds == 0) & (target == 0))
-    preds, target = preds[masked_arr], target[masked_arr]
-    num = np.abs(preds - target)
-    denom = np.abs(preds) + np.abs(target)
-    smape_val = (200 * np.sum(num / denom)) / n
-    return smape_val
+    # Step 2: refit on all data before the test period and forecast the test period
+    train_all = pd.concat([train, early])
+    model = lgb.train(LGB_PARAMS, lgb.Dataset(train_all[features], train_all["log_target"]), num_boost_round=rounds)
+    forecast = np.expm1(model.predict(test[features]))
 
-def lgbm_smape(preds, train_data):
-    labels = train_data.get_label()
-    smape_val = smape(np.expm1(preds), np.expm1(labels))
-    return 'SMAPE', smape_val, False
+    results = pd.DataFrame({
+        "Model": ["LightGBM", "Seasonal naive (same weekday last year)"],
+        "Test SMAPE": [smape(test[TARGET], forecast), smape(test[TARGET], seasonal_naive(test))],
+    }).round(2)
+    print("\nTest period (2020-10-01 - 2020-12-31):")
+    print(results.to_string(index=False))
+    results.to_csv(output / "test_results.csv", index=False)
 
-########################
-# Time-Based Validation Sets
-########################
-
-import re
-df = df.rename(columns = lambda x:re.sub('[^A-Za-z0-9_]+', '', x))
-
-# 2020'nin 10.ayına kadar train seti.
-train = df.loc[(df["transaction_date"] < "2020-10-01"), :]
-
-# 2020'nin son 3 ayı validasyon seti.
-val = df.loc[(df["transaction_date"] >= "2020-10-01"), :]
-
-cols = [col for col in train.columns if col not in ['transaction_date', 'id', "Total_Transaction","Total_Paid", "year" ]]
-
-Y_train = train['Total_Transaction']
-X_train = train[cols]
-
-Y_val = val['Total_Transaction']
-X_val = val[cols]
-
-# kontrol
-Y_train.shape, X_train.shape, Y_val.shape, X_val.shape
-
-########################
-# LightGBM Model
-########################
-
-# LightGBM parameters
-lgb_params = {'metric': {'mae'},
-              'num_leaves': 10,
-              'learning_rate': 0.02,
-              'feature_fraction': 0.8,
-              'max_depth': 5,
-              'verbose': 0,
-              'num_boost_round': 1000,
-              'early_stopping_rounds': 200,
-              'nthread': -1}
+    importance = pd.Series(model.feature_importance("gain"), index=features)
+    importance = (100 * importance / importance.sum()).nlargest(20).sort_values()
+    fig, ax = plt.subplots(figsize=(8, 7))
+    importance.plot.barh(ax=ax)
+    ax.set_xlabel("Share of total gain (%)")
+    ax.set_title("Feature importance")
+    fig.tight_layout()
+    fig.savefig(output / "feature_importance.png", dpi=120)
+    plt.close(fig)
+    print(f"\nFeature importance saved to {output / 'feature_importance.png'}")
 
 
-lgbtrain = lgb.Dataset(data=X_train, label=Y_train, feature_name=cols)
-lgbval = lgb.Dataset(data=X_val, label=Y_val, reference=lgbtrain, feature_name=cols)
-
-model = lgb.train(lgb_params, lgbtrain,
-                  valid_sets=[lgbtrain, lgbval],
-                  num_boost_round=lgb_params['num_boost_round'],
-                  early_stopping_rounds=lgb_params['early_stopping_rounds'],
-                  feval=lgbm_smape,
-                  verbose_eval=100)
-
-y_pred_val = model.predict(X_val, num_iteration=model.best_iteration)
-
-smape(np.expm1(y_pred_val), np.expm1(Y_val)) # 20.176198553335542
-
-########################
-# Değişken önem düzeyleri
-########################
-
-def plot_lgb_importances(model, plot=False, num=10):
-
-    gain = model.feature_importance('gain')
-    feat_imp = pd.DataFrame({'feature': model.feature_name(),
-                             'split': model.feature_importance('split'),
-                             'gain': 100 * gain / gain.sum()}).sort_values('gain', ascending=False)
-    if plot:
-        plt.figure(figsize=(10, 10))
-        sns.set(font_scale=1)
-        sns.barplot(x="gain", y="feature", data=feat_imp[0:25])
-        plt.title('feature')
-        plt.tight_layout()
-        plt.show()
-    else:
-        print(feat_imp.head(num))
-
-
-plot_lgb_importances(model, num=30, plot=True)
-
-lgb.plot_importance(model, max_num_features=20, figsize=(10, 10), importance_type="gain")
-plt.show()
-
+if __name__ == "__main__":
+    main()

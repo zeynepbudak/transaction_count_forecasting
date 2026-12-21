@@ -1,38 +1,59 @@
- İş Problemi
+# Daily Transaction Volume Forecasting
 
- Iyzico internetten alışveriş deneyimini hem alıcılar hem de satıcılar için kolaylaştıran bir finansal teknolojiler şirketidir.
- E-ticaret firmaları, pazaryerleri ve bireysel kullanıcılar için ödeme altyapısı sağlamaktadır.
- 2021 yılının ilk 3 ayı için merchant_id ve gün bazında toplam işlem hacmi tahmini yapılması beklenmekte.
+Forecasting the daily number of transactions of each merchant of a payment company for the next three months, using LightGBM with time series features.
 
+## Business problem
 
- Veri Seti Hikayesi
+[iyzico](https://www.iyzico.com/) is a Turkish financial technology company that provides payment infrastructure for e-commerce companies, marketplaces and individual users. The goal is to forecast the total number of transactions **per merchant and per day** for the next three months, for example for capacity and liquidity planning.
 
-  7 üye iş yerinin 2018’den 2020’e kadar olan verileri yer almaktadır.
+## Data
 
-- Transaction : İşlem sayısı
-- MerchantID : Üye iş yerlerinin id'leri
-- Paid Price : Ödeme miktarı
+Daily data of 7 merchants from 2018-01-01 to 2020-12-31.
 
+| Column | Description |
+|---|---|
+| `transaction_date` | Date |
+| `merchant_id` | Merchant ID |
+| `Total_Transaction` | Number of transactions on that day (target) |
+| `Total_Paid` | Total amount paid on that day |
 
- GÖREVLER
+> The dataset is private and is not included in this repository.
 
+## Method
 
-- Görev 1 : Veri Setinin Keşfi
-1. iyzico_data.csv dosyasını okutunuz. transaction_date değişkeninin tipini date'e çeviriniz.
-2. Veri setinin başlangıc ve bitiş tarihleri nedir?
-3. Her üye iş yerindeki toplam işlem sayısı kaçtır?
-4. Her üye iş yerindeki toplam ödeme miktarı kaçtır?
-5. Her üye iş yerinin her bir yıl içerisindeki transaction count grafiklerini gözlemleyiniz.
+**Validation design.** The data are split by time, never randomly:
 
-- Görev 2 : Feature Engineering tekniklerini uygulayanız. Yeni feature'lar türetiniz.
-1. Date Features
-2. Lag/Shifted Features
-3. Rolling Mean Features
-4. Exponentially Weighted Mean Features
+| Period | Dates | Used for |
+|---|---|---|
+| Train | 2018-01-01 – 2020-06-30 | Fitting the model |
+| Early stopping | 2020-07-01 – 2020-09-30 | Choosing the number of boosting rounds |
+| Test | 2020-10-01 – 2020-12-31 | Final evaluation |
 
-- Görev 3 : Modellemeye Hazırlık
-1. One-hot encoding yapınız.
-2. Custom Cost Function'ları tanımlayınız.
-3. Veri setini train ve validation olarak ayırınız.
+After the number of rounds is chosen, the model is refitted on all data before October 2020 and evaluated once on the test period.
 
-- Görec 4 : LightGBM Modelini oluşturunuz ve SMAPE ile hata değerini gözlemleyiniz.
+**Features**
+
+- **Calendar:** month, day of month, day of year, week of year, day of week, weekend, start and end of month, quarter
+- **Special days:** Black Friday and the summer solstice
+- **Lags:** the number of transactions 92 to 730 days earlier (e.g. the same weekday one year earlier)
+- **Rolling means** over 30 to 365 days and **exponentially weighted means** with different smoothing factors
+
+The forecast covers 92 days. Every history feature is therefore shifted by **at least 92 days**, so the model only uses information that is actually available on the forecast date.
+
+**Model:** LightGBM on the log-transformed number of transactions.
+
+**Metric:** SMAPE (symmetric mean absolute percentage error, in %). The model is compared with a simple baseline that repeats the value of the same weekday one year earlier (*seasonal naive*). A forecasting model is only useful if it beats this baseline.
+
+## How to run
+
+```bash
+pip install -r requirements.txt
+python forecast.py --data data/iyzico_data.csv          # model only
+python forecast.py --data data/iyzico_data.csv --eda    # with a plot of each merchant's daily transactions
+```
+
+The script prints the test SMAPE of LightGBM and of the baseline, and saves the results and a feature importance chart in the `output/` folder.
+
+## Tech stack
+
+Python, pandas, NumPy, LightGBM, matplotlib
